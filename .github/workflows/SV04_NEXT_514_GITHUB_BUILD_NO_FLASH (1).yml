@@ -1,0 +1,482 @@
+name: SV04 NEXT 514 STM32 build and DWIN set build (NO FLASH)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-514:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository (contains the SV04 ini/ directory)
+        uses: actions/checkout@v4
+      - name: Verify pinned 514 source archive and extract isolated build tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence /tmp/sv04_514
+          echo "852fc5696b8ad37d70c4b465a80bd51906d2db03fac0f50634399843abce6222  SV04_NEXT_514_INTEGRIERTE_QUELLEN_NO_FLASH.zip" | sha256sum -c -
+          unzip -q SV04_NEXT_514_INTEGRIERTE_QUELLEN_NO_FLASH.zip -d /tmp/sv04_514
+          printf 'FLASH_ALLOWED=NO\nHARDWARE_TESTED=NO\nSOURCE_REVISION=514\nBUILD_REVISION=514\nBUILD_514=STARTED\n' | tee evidence/STATUS.txt
+      - name: Use the SV04 ini/ directory from this repository (never upstream Marlin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 475-480 and 512 built successfully with exactly this ini/ directory (stm32f1.ini sha256 bec65899...).
+          test -d ini
+          test ! -e /tmp/sv04_514/ini
+          cp -a ini /tmp/sv04_514/ini
+          cmp platformio.ini /tmp/sv04_514/platformio.ini
+          (cd /tmp/sv04_514 && sha256sum platformio.ini ini/*.ini) | tee evidence/ini_sha256.txt
+      - name: Pre-compile environment gate (pinned ini hashes, board, variant, timers, display sources)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/gate
+          cat > /tmp/gate/sv04_env_gate_512.py <<'PYGATE'
+          #!/usr/bin/env python3
+          # SV04 NEXT 512 - Vor-Compile-Pruefung der Build-Umgebung (kein Ersatz fuer den echten STM32-Compile).
+          #
+          # Zweck: Die Fehler 509/510/511 entstanden, weil der ini-Ordner des SV04-Repos durch den von
+          # Original-Marlin 2.0.9.2 ersetzt wurde. Dieses Gate stellt VOR dem Compile fest, ob die
+          # Umgebung zu SV04-Pinbelegung, Display-Quellen und Timer-Zuordnung passt - und bricht sonst ab.
+          # Es unterdrueckt KEINE Marlin-Pruefung; es kommt zusaetzlich.
+          #
+          # Aufruf:  python3 -I sv04_env_gate_512.py BAUMVERZEICHNIS [--env NAME] [--skip-hash] [--quiet]
+          # Ausgang: 0 = alle Pruefungen bestanden, 1 = mindestens eine Pruefung fehlgeschlagen
+          import hashlib, os, re, sys
+
+          ENV_DEFAULT = "STM32F103RET6_creality"
+
+          # Festgelegter Stand (origin/master f94cef2, 2026-12-13): wird auch von der 480-Build-Beweisdatei bestaetigt
+          # (stm32f1.ini bec65899..., platformio.ini 9c2938de...).
+          PINNED_SHA256 = {
+              "platformio.ini":       "9c2938dee97e41cd76919628ba74588e91b3313eecb3626df50e1cddd229f02c",
+              "ini/avr.ini":          "3ffe31796cba0bae941362ae11c63a610bc728c5ca538d896fa9f5a4db65bd4b",
+              "ini/due.ini":          "91482b4d175f3b7c32d03e402abbbcaa9e172d29fe58ad0ebdce77fd20c67c22",
+              "ini/esp32.ini":        "9a4da967d9713e4845e6ff8deff1bcabcd8e99cd4abcb4bd5d8939ffed87b88d",
+              "ini/features.ini":     "d062bdaa02d6e36aa2b7d5434dfa0dee184acecbd89da4366f91fc84f620df97",
+              "ini/lpc176x.ini":      "a3e576b25ce0a8c9add582c0f38c48703dfd6fd691ad11d4e607bd5ed6edaf42",
+              "ini/native.ini":       "f84e61e590d1ec694c2c473ad712bb4aa863a37ef1c623043c9514f7a4a5f8f7",
+              "ini/samd51.ini":       "ff1a3132fbe290dd5618f9395552e09cc7f11b1c15d65874372b6eb65f4f77aa",
+              "ini/stm32-common.ini": "207ca631a3fd98392b264d71b8e6f5e626f8042001bcc1a04ed936ad2a8ac963",
+              "ini/stm32f0.ini":     "bdfa4381f35fe1b8ad83983c6bafc6cc504b8441819737be49056cd210b0c0ca",
+              "ini/stm32f1-maple.ini": "dc536bdb76e911ab08f2ce755dca8603e2a29f7a35bdea3049a2cfb5bff0d8d2",
+              "ini/stm32f1.ini":     "bec6589957ed8a1edda4bb7e79d4215c6a333323e8779ecf0d8586a8646cec28",
+              "ini/stm32f4.ini":     "9a1a3e3d75ba01df486a759b334422a89d00c00b315f689de25ccf1226d3d8ea",
+              "ini/stm32f7.ini":     "22f98ccfd66fc1e363538bc55b2bced8b57220cdbe695c2a557fae586a5b4fd1",
+              "ini/stm32h7.ini":     "41c314d49dc34667c29425f119874c6df9647c3f676e0f1a46e8ac3e8541b75a",
+              "ini/teensy.ini":      "f3856d28796d550e5c83a5c5aa66e12994de5f734b26e9d6c8c445ef62233c8b",
+          }
+
+          # Historie des SV04-Repos (aus ini/stm32f1.ini, im erfolgreichen 480-Build verwendet). Aenderung nur mit Entscheidung.
+          EXPECTED_BOARD = "genericSTM32F103VE"
+          EXPECTED_VARIANT = "MARLIN_F103Vx"
+          EXPECTED_OFFSET = "0x7000"
+          EXPECTED_UPLOAD_OFFSET = "0x08007000"
+
+          # Timer-Standards des Arduino-Cores 1.9.0 (Beleg: evidence/01_*.txt). Dort OHNE #ifndef -> Kommandozeile unwirksam.
+          FRAMEWORK_VARIANT_TIMERS = {"Generic_F103Vx": {"TIMER_TONE": "TIM3", "TIMER_SERVO": "TIM2", "guarded": False}}
+
+          RESULTS = []
+
+
+          def report(ok, gid, text):
+              RESULTS.append((ok, gid, text))
+              print(("PASS " if ok else "FAIL ") + gid + "  " + text)
+              return ok
+
+
+          def read(path):
+              with open(path, "r", encoding="utf-8", errors="replace") as f:
+                  return f.read()
+
+
+          def sha256(path):
+              with open(path, "rb") as f:
+                  return hashlib.sha256(f.read()).hexdigest()
+
+
+          # ---------------------------------------------------------------- ini-Parser (eigener, kein PlatformIO)
+          def parse_ini(path_list):
+              sections = {}
+              for p in path_list:
+                  cur = None
+                  key = None
+                  for raw in read(p).splitlines():
+                      if not raw.strip():
+                          key = None if cur is None else key
+                          continue
+                      s = raw.strip()
+                      if s.startswith("#") or s.startswith(";"):
+                          continue
+                      m = re.match(r"^\[([^\]]+)\]\s*$", raw)
+                      if m:
+                          cur = m.group(1)
+                          sections.setdefault(cur, {})
+                          key = None
+                          continue
+                      if cur is None:
+                          continue
+                      if raw[0] in " \t" and key is not None:
+                          sections[cur][key] += "\n" + s
+                          continue
+                      m = re.match(r"^([A-Za-z0-9_.\-]+)\s*[=:]\s*(.*)$", raw)
+                      if m:
+                          key = m.group(1)
+                          sections[cur][key] = m.group(2).strip()
+                      else:
+                          key = None
+              return sections
+
+
+          def find_section(sections, name):
+              for cand in (name, "env:" + name):
+                  if cand in sections:
+                      return cand
+              return None
+
+
+          def lookup(sections, sec, key, depth=0):
+              if depth > 20 or sec not in sections:
+                  return None
+              if key in sections[sec]:
+                  return resolve(sections, sections[sec][key], depth + 1)
+              ext = sections[sec].get("extends")
+              if ext:
+                  for parent in [x.strip() for x in re.split(r"[,\n]", ext) if x.strip()]:
+                      ps = find_section(sections, parent)
+                      if ps:
+                          v = lookup(sections, ps, key, depth + 1)
+                          if v is not None:
+                              return v
+              return None
+
+
+          def resolve(sections, text, depth=0):
+              def sub(m):
+                  ref_sec, ref_key = m.group(1), m.group(2)
+                  ps = find_section(sections, ref_sec)
+                  v = lookup(sections, ps, ref_key, depth + 1) if ps else None
+                  return v if v is not None else m.group(0)
+              prev = None
+              out = text
+              for _ in range(10):
+                  if prev == out:
+                      break
+                  prev = out
+                  out = re.sub(r"\$\{([^.}]+)\.([^}]+)\}", sub, out)
+              return out
+
+
+          # ---------------------------------------------------------------- Timer-Rechnung (gleiche Logik wie timers.cpp)
+          def timers_in_use(servo, tone, serial, step, temp):
+              t = []
+              if serial:
+                  t.append(("TP_SERIAL", serial))
+              if tone:
+                  t.append(("TP_TONE", tone))
+              if servo:
+                  t.append(("TP_SERVO", servo))
+              t.append(("TP_STEP", step))
+              t.append(("TP_TEMP", temp))
+              return t
+
+
+          def conflicts(table):
+              out = []
+              for i in range(len(table)):
+                  for j in range(i + 1, len(table)):
+                      if table[i][1] == table[j][1]:
+                          out.append((table[i], table[j]))
+              return out
+
+
+          def active_define(text, name):
+              """True, wenn '#define NAME' in einer nicht auskommentierten Zeile steht."""
+              return re.search(r"^[ \t]*#[ \t]*define[ \t]+" + re.escape(name) + r"\b", text, re.M) is not None
+
+
+          def timer_number(tok):
+              m = re.fullmatch(r"TIM(\d+)", tok or "")
+              return int(m.group(1)) if m else None
+
+
+          # ---------------------------------------------------------------- Pruefungen
+          def main(argv):
+              tree = None
+              env = ENV_DEFAULT
+              skip_hash = False
+              i = 1
+              while i < len(argv):
+                  a = argv[i]
+                  if a == "--env":
+                      i += 1
+                      env = argv[i]
+                  elif a == "--skip-hash":
+                      skip_hash = True
+                  elif a == "--quiet":
+                      pass
+                  elif tree is None:
+                      tree = a
+                  i += 1
+              if not tree or not os.path.isdir(tree):
+                  print("Aufruf: sv04_env_gate_512.py BAUMVERZEICHNIS [--env NAME] [--skip-hash]")
+                  return 2
+
+              # G1 - festgelegte Pruefsummen von platformio.ini und ini/*.ini
+              if skip_hash:
+                  report(True, "G1", "Pruefsummen uebersprungen (--skip-hash, nur fuer Tests)")
+              else:
+                  bad = []
+                  for rel, want in PINNED_SHA256.items():
+                      p = os.path.join(tree, rel)
+                      if not os.path.isfile(p):
+                          bad.append(rel + " fehlt")
+                      elif sha256(p) != want:
+                          bad.append(rel + " weicht ab")
+                  extra = []
+                  inid = os.path.join(tree, "ini")
+                  if os.path.isdir(inid):
+                      extra = sorted("ini/" + f for f in os.listdir(inid) if f.endswith(".ini") and "ini/" + f not in PINNED_SHA256)
+                  if extra:
+                      bad.append("unbekannte ini-Dateien: " + ", ".join(extra))
+                  report(not bad, "G1", "ini-Ordner und platformio.ini == festgelegter Repo-Stand (%d Dateien)" % len(PINNED_SHA256) if not bad else "Abweichung: " + "; ".join(bad))
+
+              # G2 - Umgebung aufloesen
+              ini_files = [os.path.join(tree, "platformio.ini")]
+              inid = os.path.join(tree, "ini")
+              if os.path.isdir(inid):
+                  ini_files += [os.path.join(inid, f) for f in sorted(os.listdir(inid)) if f.endswith(".ini")]
+              ini_files = [p for p in ini_files if os.path.isfile(p)]
+              if not ini_files:
+                  report(False, "G2", "keine ini-Dateien im Baum")
+                  return summary()
+              sections = parse_ini(ini_files)
+              sec = find_section(sections, env)
+              if not sec:
+                  report(False, "G2", "Umgebung %s nicht gefunden" % env)
+                  return summary()
+              board = lookup(sections, sec, "board")
+              variant = lookup(sections, sec, "board_build.variant")
+              platform = lookup(sections, sec, "platform")
+              offset = lookup(sections, sec, "board_build.offset")
+              up_off = lookup(sections, sec, "board_upload.offset_address")
+              bflags = lookup(sections, sec, "build_flags") or ""
+              uflags = lookup(sections, sec, "build_unflags") or ""
+              ok = (board == EXPECTED_BOARD and variant == EXPECTED_VARIANT and offset == EXPECTED_OFFSET and up_off == EXPECTED_UPLOAD_OFFSET)
+              report(ok, "G2", "Umgebung %s: board=%s variant=%s offset=%s upload=%s platform=%s" % (env, board, variant, offset, up_off, platform)
+                     + ("" if ok else "  (erwartet: %s / %s / %s / %s)" % (EXPECTED_BOARD, EXPECTED_VARIANT, EXPECTED_OFFSET, EXPECTED_UPLOAD_OFFSET)))
+              flags = bflags.replace("\n", " ").split()
+              has_hal = "-DHAL_STM32" in flags
+              report(has_hal and "-DUSBCON" in uflags, "G2b", "HAL_STM32 gesetzt, USBCON/USBD_USE_CDC entfernt (wie in der Umgebung des erfolgreichen 480-Builds)")
+
+              # G3 - Variante: Datei vorhanden, TIMER_SERVO-Standard und Schutz (#ifndef)
+              vname = variant or "(keine -> Framework-Standard des Boards)"
+              servo_default = None
+              tone_default = None
+              guarded = None
+              if variant and variant.startswith("MARLIN_"):
+                  vp = os.path.join(tree, "buildroot", "share", "PlatformIO", "variants", variant, "variant.h")
+                  if not os.path.isfile(vp):
+                      report(False, "G3", "Variante %s fehlt im Baum (%s)" % (variant, vp))
+                      return summary()
+                  vt = read(vp)
+                  ms = re.search(r"#ifndef[ \t]+TIMER_SERVO\s*\n\s*#define[ \t]+TIMER_SERVO[ \t]+(TIM\d+)", vt)
+                  mt = re.search(r"#ifndef[ \t]+TIMER_TONE\s*\n\s*#define[ \t]+TIMER_TONE[ \t]+(TIM\d+)", vt)
+                  mu = re.search(r"^[ \t]*#define[ \t]+TIMER_SERVO[ \t]+(TIM\d+)", vt, re.M)
+                  if ms:
+                      servo_default, guarded = ms.group(1), True
+                  elif mu:
+                      servo_default, guarded = mu.group(1), False
+                  tone_default = mt.group(1) if mt else None
+                  report(servo_default is not None, "G3", "Variante %s: TIMER_SERVO-Standard %s, Kommandozeile %s" % (variant, servo_default, "wirksam (#ifndef)" if guarded else "UNWIRKSAM (kein #ifndef)"))
+              elif variant in FRAMEWORK_VARIANT_TIMERS:
+                  d = FRAMEWORK_VARIANT_TIMERS[variant]
+                  servo_default, tone_default, guarded = d["TIMER_SERVO"], d["TIMER_TONE"], d["guarded"]
+                  report(True, "G3", "Framework-Variante %s: TIMER_SERVO fest %s (ohne #ifndef)" % (variant, servo_default))
+              else:
+                  if variant is None and board == "genericSTM32F103VE":
+                      d = FRAMEWORK_VARIANT_TIMERS["Generic_F103Vx"]
+                      servo_default, tone_default, guarded = d["TIMER_SERVO"], d["TIMER_TONE"], d["guarded"]
+                      report(True, "G3", "keine Variante gesetzt -> Board-Standard Generic_F103Vx: TIMER_SERVO fest %s (ohne #ifndef)" % servo_default)
+                  else:
+                      report(False, "G3", "Variante %s unbekannt: Timer-Standard nicht belegt -> sicherer Abbruch" % vname)
+                      return summary()
+
+              # G4 - wirksamer Servo-Timer
+              m = re.search(r"-DTIMER_SERVO=(TIM\d+)", " ".join(flags))
+              servo_flag = m.group(1) if m else None
+              if servo_flag and not guarded:
+                  report(False, "G4", "-DTIMER_SERVO=%s wird von der Variante ueberschrieben (Standard %s) -> Konfiguration widerspruechlich" % (servo_flag, servo_default))
+                  servo_eff = servo_default
+              else:
+                  servo_eff = servo_flag or servo_default
+                  report(True, "G4", "wirksamer TIMER_SERVO = %s" % servo_eff)
+              m = re.search(r"-DTIMER_TONE=(TIM\d+)", " ".join(flags))
+              tone_eff = (m.group(1) if (m and guarded) else tone_default)
+
+              # G5 - STEP/TEMP-Timer fuer STM32F1xx aus dem echten timers.cpp, kein Board-Override
+              tpath = os.path.join(tree, "Marlin", "src", "HAL", "STM32", "timers.cpp")
+              tt = read(tpath) if os.path.isfile(tpath) else ""
+              m = re.search(r"#elif defined\(STM32F1xx\)\s*\n\s*#define MCU_STEP_TIMER\s+(\d+)\s*\n\s*#define MCU_TEMP_TIMER\s+(\d+)", tt)
+              step_n, temp_n = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+              pinsf = os.path.join(tree, "Marlin", "src", "pins", "stm32f1", "pins_CREALITY_V4.h")
+              pins_txt = read(pinsf) if os.path.isfile(pinsf) else ""
+              override = active_define(pins_txt, "STEP_TIMER") or active_define(pins_txt, "TEMP_TIMER")
+              report(m is not None and not override, "G5", "Marlin-Timer fuer STM32F1xx: STEP=TIM%s TEMP=TIM%s, Board-Override in der Pin-Datei: %s" % (step_n, temp_n, "JA" if override else "nein"))
+              if step_n is None:
+                  return summary()
+
+              # G6 - benutzte Timer aus der Konfiguration (BLTouch/Servo, Lautsprecher, TMC-Software-Seriell)
+              cfg = ""
+              for fn in ("Configuration.h", "Configuration_adv.h"):
+                  p = os.path.join(tree, "Marlin", fn)
+                  if os.path.isfile(p):
+                      cfg += read(p) + "\n"
+              use_servo = active_define(cfg, "BLTOUCH") or re.search(r"^[ \t]*#[ \t]*define[ \t]+NUM_SERVOS[ \t]+[1-9]", cfg, re.M) is not None
+              use_tone = active_define(cfg, "SPEAKER")
+              tmc = re.search(r"^[ \t]*#[ \t]*define[ \t]+[XYZE][0-9]?_DRIVER_TYPE[ \t]+TMC", cfg, re.M) is not None
+              if tmc:
+                  report(False, "G6", "TMC-Treiber aktiv: Timer-Rechnung fuer Software-Seriell ist hier nicht abgedeckt -> sicherer Abbruch")
+                  return summary()
+              table = timers_in_use(servo_eff if use_servo else None, tone_eff if use_tone else None, None, "TIM%d" % step_n, "TIM%d" % temp_n)
+              table_n = [(p, timer_number(t)) for p, t in table]
+              print("      timers_in_use: " + ", ".join("%s=%s" % (p, t) for p, t in table))
+              c = conflicts(table_n)
+              report(not c, "G6", "kein Timer doppelt belegt" if not c else "Timer-Konflikt: " + "; ".join("%s und %s -> TIM%s" % (a[0], b[0], a[1]) for a, b in c))
+
+              # G7 - Display-Quellen werden mitkompiliert (RTS_AVAILABLE -> src/lcd/e3v2/creality)
+              feat = read(os.path.join(tree, "ini", "features.ini")) if os.path.isfile(os.path.join(tree, "ini", "features.ini")) else ""
+              mapped = re.search(r"^RTS_AVAILABLE\s*=\s*src_filter=\+<src/lcd/e3v2/creality>", feat, re.M) is not None
+              report(active_define(cfg, "RTS_AVAILABLE") and mapped, "G7", "RTS_AVAILABLE aktiv und in ini/features.ini auf src/lcd/e3v2/creality abgebildet" if (active_define(cfg, "RTS_AVAILABLE") and mapped) else "Display-Quellen wuerden NICHT mitkompiliert (RTS_AVAILABLE %s, features.ini-Eintrag %s)" % ("aktiv" if active_define(cfg, "RTS_AVAILABLE") else "inaktiv", "da" if mapped else "fehlt"))
+
+              # G8 - Pin-Datei: Port-Bereich (nur belegte Pins, die in #define-Zeilen stehen)
+              pins = set(re.findall(r"^[ \t]*#[ \t]*define[ \t]+\w+[ \t]+(P[A-G]\d{1,2})\b", pins_txt, re.M))
+              ports = {p[1] for p in pins}
+              beyond100 = sorted(p for p in pins if p[1] in "FG" or int(p[2:]) > 15)
+              not64 = sorted(p for p in pins if not (p[1] in "ABC" or p == "PD2"))
+              report(bool(pins) and not beyond100, "G8", "%d Pins in der Pin-Datei, Ports %s; ausserhalb LQFP100: %s; nicht auf LQFP64: %d (%s...)" % (len(pins), "".join(sorted(ports)), beyond100 or "keine", len(not64), ",".join(not64[:6])))
+              return summary()
+
+
+          def summary():
+              ok = all(r[0] for r in RESULTS)
+              print("GATE_512=%s  (%d Pruefungen, %d fehlgeschlagen)" % ("PASS" if ok else "FAIL", len(RESULTS), sum(1 for r in RESULTS if not r[0])))
+              return 0 if ok else 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main(sys.argv))
+          PYGATE
+          python3 -I /tmp/gate/sv04_env_gate_512.py /tmp/sv04_514 2>&1 | tee evidence/gate_512.txt
+      - name: Source and safety gates 514 (mesh contract, byte-identity of everything else with 508)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I /tmp/sv04_514/validate_514.py /tmp/sv04_514 /tmp/sv04_514/MANIFEST_514.json 2>&1 | tee evidence/validate_514.txt
+          printf 'FLASH_ALLOWED=NO\nHARDWARE_TESTED=NO\n' > /tmp/sv04_514/FLASH_STATUS.txt
+      - name: Install pinned PlatformIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user platformio==6.1.18
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Compile STM32F103RET6_creality (SV04 environment, VE chip) - candidate only
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The environment NAME is historic. In this repository it builds board genericSTM32F103VE
+          # with variant MARLIN_F103Vx (see ini/stm32f1.ini). No Marlin safety check is changed or disabled.
+          "$HOME/.local/bin/pio" run -d /tmp/sv04_514 -e STM32F103RET6_creality 2>&1 | tee evidence/stm32_514_build.log
+          test -s /tmp/sv04_514/.pio/build/STM32F103RET6_creality/firmware.bin
+      - name: Package evidence - never release for flashing
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          BIN=/tmp/sv04_514/.pio/build/STM32F103RET6_creality/firmware.bin
+          if [ -s "$BIN" ]; then
+            SHA=$(sha256sum "$BIN" | cut -c1-64)
+            cp "$BIN" "evidence/SV04_NEXT_514_${SHA:0:8}_NOT_APPROVED_FOR_FLASH.bin"
+            echo "$SHA  firmware.bin" > evidence/firmware.sha256
+            if grep -aq 'SV04-NEXT-514' "$BIN"; then echo 'BIN_IDENTITY_514=PASS' >> evidence/STATUS.txt; else echo 'BIN_IDENTITY_514=FAIL' >> evidence/STATUS.txt; fi
+            echo 'BUILD_514=PASS' >> evidence/STATUS.txt
+          else
+            echo 'BUILD_514=FAIL' >> evidence/STATUS.txt
+          fi
+          printf 'FLASH_ALLOWED=NO\nHARDWARE_TESTED=NO\nG28_OK=NO\n' >> evidence/STATUS.txt
+          grep -nE 'error|Error|undefined reference|static assertion' evidence/stm32_514_build.log 2>/dev/null | head -60 > evidence/FIRST_ERRORS.txt || true
+          grep -nE 'RAM:|Flash:|PLATFORM:|HARDWARE:|framework-arduinoststm32 @|toolchain-gccarmnoneeabi @' evidence/stm32_514_build.log 2>/dev/null > evidence/BUILD_FACTS.txt || true
+          echo 'FLASH_ALLOWED=NO. Compiler output is not hardware approval. Flash offset and bootloader are unverified on hardware.' > evidence/README_NO_FLASH.txt
+      - name: Upload diagnostics and unapproved candidate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SV04_NEXT_514_BUILD_DIAGNOSTICS_NO_FLASH
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
+  dwin-514:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Verify pinned 514 source archive and extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence /tmp/sv04_514
+          echo "852fc5696b8ad37d70c4b465a80bd51906d2db03fac0f50634399843abce6222  SV04_NEXT_514_INTEGRIERTE_QUELLEN_NO_FLASH.zip" | sha256sum -c -
+          unzip -q SV04_NEXT_514_INTEGRIERTE_QUELLEN_NO_FLASH.zip -d /tmp/sv04_514
+          printf 'FLASH_ALLOWED=NO\nHARDWARE_TESTED=NO\nDWIN_SET_514=STARTED\n' | tee evidence/STATUS.txt
+      - name: Fetch the unchanged OEM display set at the pinned commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/johncarlson21/SV04-Touchscreen.git /tmp/oem
+          git -C /tmp/oem checkout --quiet 66939a48c09184c326102f89ec9a1ea0c259d304
+          test "$(git -C /tmp/oem rev-parse HEAD)" = "66939a48c09184c326102f89ec9a1ea0c259d304"
+          ls /tmp/oem/DWIN_SET | wc -l | tee evidence/oem_file_count.txt
+      - name: Build the DWIN set 514 (hard stop on any OEM hash difference, VP conflict, overlap or roundtrip difference)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/sv04_514/DWIN_514
+          python3 -I sources/build_dwin_set.py --oem /tmp/oem/DWIN_SET --oem-root /tmp/oem --pins oem_pins.json --assets assets --out build 2>&1 | tee /tmp/dwin_build.txt
+          grep -v '^#' EXPECTED_DWIN_SET_514.sha256 > /tmp/expected.sha256
+          (cd build/DWIN_SET && sha256sum -c /tmp/expected.sha256) | tee /tmp/dwin_expected_check.txt
+          cp /tmp/dwin_build.txt /tmp/dwin_expected_check.txt "$GITHUB_WORKSPACE/evidence/"
+      - name: Offline test suite of the display builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet pytest==8.3.4 pillow==11.1.0
+          cd /tmp/sv04_514/DWIN_514
+          # One test (assets reproduced from the image generator) depends on the font/Pillow build of the machine and runs only locally.
+          /tmp/venv/bin/python -I -m pytest -q -p no:cacheprovider tests \
+            --deselect tests/test_build.py::test_assets_are_portrait_baseline_and_match_generator 2>&1 | tee "$GITHUB_WORKSPACE/evidence/dwin_pytest.txt"
+      - name: Package the DWIN set - never release for flashing
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          if [ -d /tmp/sv04_514/DWIN_514/build/DWIN_SET ]; then
+            mkdir -p evidence/DWIN_SET_514_NOT_APPROVED_FOR_FLASH
+            cp -a /tmp/sv04_514/DWIN_514/build/DWIN_SET /tmp/sv04_514/DWIN_514/build/BUILD_MANIFEST.json /tmp/sv04_514/DWIN_514/build/before_after_controls.csv /tmp/sv04_514/DWIN_514/build/before_after_icl.csv /tmp/sv04_514/DWIN_514/build/vp_usage.csv evidence/DWIN_SET_514_NOT_APPROVED_FOR_FLASH/
+            echo 'DWIN_SET_514=BUILT' >> evidence/STATUS.txt
+          else
+            echo 'DWIN_SET_514=FAIL' >> evidence/STATUS.txt
+          fi
+          printf 'FLASH_ALLOWED=NO\nHARDWARE_TESTED=NO\n' >> evidence/STATUS.txt
+          echo 'FLASH_ALLOWED=NO. The display set was built offline from the pinned OEM files and never tested on a display.' > evidence/README_NO_FLASH.txt
+      - name: Upload the DWIN set and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SV04_NEXT_514_DWIN_SET_NO_FLASH
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
