@@ -1,0 +1,100 @@
+name: SV04 NEXT 511 STM32F103VE diagnostic compile NO FLASH
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-511:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Verify pinned 508 source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "07dc353876a2582035ba8de3f6d63b369103e642b456cd94e346c5cf9f9a5519  SV04_NEXT_508_INTEGRIERTE_QUELLEN_NO_FLASH.zip" | sha256sum -c -
+      - name: Extract isolated build source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sv04_508
+          unzip -q SV04_NEXT_508_INTEGRIERTE_QUELLEN_NO_FLASH.zip -d /tmp/sv04_508
+      - name: Restore pinned Marlin 2.0.9.2 INI definitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 508 source archive contains only platformio.ini, but none of its ini/* dependencies.
+          # Recover ONLY the missing INI directory from the matching Marlin 2.0.9.2 tag.
+          test ! -d /tmp/sv04_508/ini || { echo "Unexpected ini/ already present; stop"; exit 1; }
+          grep -q '^#define MARLIN_HEX_VERSION 02000902' /tmp/sv04_508/Marlin/src/inc/Version.h
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/MarlinFirmware/Marlin/archive/refs/tags/2.0.9.2.tar.gz \
+            -o /tmp/marlin-2.0.9.2.tar.gz
+          mkdir -p /tmp/marlin_upstream
+          tar -xzf /tmp/marlin-2.0.9.2.tar.gz -C /tmp/marlin_upstream
+          test -f /tmp/marlin_upstream/Marlin-2.0.9.2/ini/stm32f1.ini
+          cp -a /tmp/marlin_upstream/Marlin-2.0.9.2/ini /tmp/sv04_508/ini
+          echo "Marlin 2.0.9.2 INI restored; 508 firmware sources unchanged"
+          sha256sum /tmp/marlin-2.0.9.2.tar.gz | tee "$GITHUB_WORKSPACE/upstream_marlin_ini_provenance.txt"
+          grep -R '^\[env:STM32F103VE\]' /tmp/sv04_508/ini || {
+            echo 'ERROR: upstream ini set lacks the requested environment; do not compile'; exit 1;
+          }
+      - name: Diagnostic board-environment alignment (compile only; not flash approved)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          pins=Path('/tmp/sv04_508/Marlin/src/pins/pins.h')
+          src=pins.read_text()
+          # Marlin 2.0.9.2 board whitelist excludes generic STM32F103VE,
+          # although this project's custom V5.2.1 pins use PD/PE (100-pin).
+          marker='''#include "stm32f1/pins_CREALITY_V4.h"         // STM32F1                                env:STM32F103RET6_creality env:STM32F103RET6_creality_maple'''
+          assert src.count(marker)==1, 'Expected exactly one pinned Creality V4 mapping'
+          replacement=marker+' env:STM32F103VE'
+          pins.write_text(src.replace(marker,replacement))
+          print('DIAGNOSTIC ONLY: STM32F103VE added to board whitelist; pin definitions untouched')
+          PYCODE
+          echo 'NOT_APPROVED_FOR_FLASH: diagnostic-only modified pins.h environment whitelist' > "$GITHUB_WORKSPACE/511_diagnostic_scope.txt"
+          grep -F 'env:STM32F103VE' /tmp/sv04_508/Marlin/src/pins/pins.h
+      - name: Source and safety gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 validate_508.py /tmp/sv04_508 MANIFEST_508.json
+          echo "FLASH_ALLOWED=NO" | tee /tmp/sv04_508/FLASH_STATUS.txt
+          echo "HARDWARE_TESTED=NO" >> /tmp/sv04_508/FLASH_STATUS.txt
+      - name: Install pinned PlatformIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user platformio==6.1.18
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Compile STM32F103VE firmware candidate only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/sv04_508
+          # DIAGNOSTIC BUILD ONLY. Exact MCU package, flash offset and real board
+          # must be verified before producing any hardware-facing firmware.
+          "$HOME/.local/bin/pio" run -e STM32F103VE 2>&1 | tee "$GITHUB_WORKSPACE/stm32_511_build.log"
+      - name: Package evidence candidate - never release for flashing
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          cp -f stm32_511_build.log evidence/ 2>/dev/null || true
+          cp -f upstream_marlin_ini_provenance.txt evidence/ 2>/dev/null || true
+          cp -f 511_diagnostic_scope.txt evidence/ 2>/dev/null || true
+          cp -f /tmp/sv04_508/FLASH_STATUS.txt evidence/ 2>/dev/null || true
+          cp -f /tmp/sv04_508/.pio/build/STM32F103VE/firmware.bin evidence/UNTESTED_NOT_APPROVED_FOR_FLASH.bin 2>/dev/null || true
+          echo 'FLASH_ALLOWED=NO. Diagnostic build with temporary environment whitelist, NOT FOR FLASHING.' > evidence/README_NO_FLASH.txt
+      - name: Upload diagnostics and unapproved candidate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SV04_NEXT_511_BUILD_DIAGNOSTICS_NO_FLASH
+          path: evidence/
+          if-no-files-found: warn
