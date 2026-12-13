@@ -1,0 +1,58 @@
+name: SV04 NEXT 508 C3 + Mesh STM32 compile NO FLASH
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-508:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Verify pinned 508 source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "07dc353876a2582035ba8de3f6d63b369103e642b456cd94e346c5cf9f9a5519  SV04_NEXT_508_INTEGRIERTE_QUELLEN_NO_FLASH.zip" | sha256sum -c -
+      - name: Extract isolated build source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sv04_508
+          unzip -q SV04_NEXT_508_INTEGRIERTE_QUELLEN_NO_FLASH.zip -d /tmp/sv04_508
+      - name: Source and safety gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 validate_508.py /tmp/sv04_508 MANIFEST_508.json
+          echo "FLASH_ALLOWED=NO" | tee /tmp/sv04_508/FLASH_STATUS.txt
+          echo "HARDWARE_TESTED=NO" >> /tmp/sv04_508/FLASH_STATUS.txt
+      - name: Install pinned PlatformIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user platformio==6.1.18
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Compile STM32F103RET6_creality firmware candidate only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/sv04_508
+          "$HOME/.local/bin/pio" run -e STM32F103RET6_creality 2>&1 | tee "$GITHUB_WORKSPACE/stm32_508_build.log"
+      - name: Package evidence candidate - never release for flashing
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          cp -f stm32_508_build.log evidence/ 2>/dev/null || true
+          cp -f /tmp/sv04_508/FLASH_STATUS.txt evidence/ 2>/dev/null || true
+          cp -f /tmp/sv04_508/.pio/build/STM32F103RET6_creality/firmware.bin evidence/UNTESTED_NOT_APPROVED_FOR_FLASH.bin 2>/dev/null || true
+          echo 'FLASH_ALLOWED=NO. Compiler output is not hardware approval.' > evidence/README_NO_FLASH.txt
+      - name: Upload diagnostics and unapproved candidate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SV04_NEXT_508_BUILD_DIAGNOSTICS_NO_FLASH
+          path: evidence/
+          if-no-files-found: warn
