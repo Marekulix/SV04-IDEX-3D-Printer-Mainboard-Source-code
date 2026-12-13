@@ -1,0 +1,79 @@
+name: SV04 NEXT 509 Repair missing Marlin INI and compile NO FLASH
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-509:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Verify pinned 508 source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "07dc353876a2582035ba8de3f6d63b369103e642b456cd94e346c5cf9f9a5519  SV04_NEXT_508_INTEGRIERTE_QUELLEN_NO_FLASH.zip" | sha256sum -c -
+      - name: Extract isolated build source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sv04_508
+          unzip -q SV04_NEXT_508_INTEGRIERTE_QUELLEN_NO_FLASH.zip -d /tmp/sv04_508
+      - name: Restore missing upstream Marlin 2.0.9.2 INI definitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 508 source archive contains only platformio.ini, but none of its ini/* dependencies.
+          # Recover ONLY the missing INI directory from the matching Marlin 2.0.9.2 tag.
+          test ! -d /tmp/sv04_508/ini || { echo "Unexpected ini/ already present; stop"; exit 1; }
+          grep -q '^#define MARLIN_HEX_VERSION 02000902' /tmp/sv04_508/Marlin/src/inc/Version.h
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/MarlinFirmware/Marlin/archive/refs/tags/2.0.9.2.tar.gz \
+            -o /tmp/marlin-2.0.9.2.tar.gz
+          mkdir -p /tmp/marlin_upstream
+          tar -xzf /tmp/marlin-2.0.9.2.tar.gz -C /tmp/marlin_upstream
+          test -f /tmp/marlin_upstream/Marlin-2.0.9.2/ini/stm32f1.ini
+          cp -a /tmp/marlin_upstream/Marlin-2.0.9.2/ini /tmp/sv04_508/ini
+          echo "Upstream Marlin 2.0.9.2 INI directory restored; 508 firmware sources unchanged"
+          sha256sum /tmp/marlin-2.0.9.2.tar.gz | tee "$GITHUB_WORKSPACE/upstream_marlin_ini_provenance.txt"
+          grep -R '^\[env:STM32F103RET6_creality\]' /tmp/sv04_508/ini || {
+            echo 'ERROR: upstream ini set lacks the requested environment; do not compile'; exit 1;
+          }
+      - name: Source and safety gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 validate_508.py /tmp/sv04_508 MANIFEST_508.json
+          echo "FLASH_ALLOWED=NO" | tee /tmp/sv04_508/FLASH_STATUS.txt
+          echo "HARDWARE_TESTED=NO" >> /tmp/sv04_508/FLASH_STATUS.txt
+      - name: Install pinned PlatformIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user platformio==6.1.18
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Compile STM32F103RET6_creality firmware candidate only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/sv04_508
+          "$HOME/.local/bin/pio" run -e STM32F103RET6_creality 2>&1 | tee "$GITHUB_WORKSPACE/stm32_509_build.log"
+      - name: Package evidence candidate - never release for flashing
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          cp -f stm32_509_build.log evidence/ 2>/dev/null || true
+          cp -f upstream_marlin_ini_provenance.txt evidence/ 2>/dev/null || true
+          cp -f /tmp/sv04_508/FLASH_STATUS.txt evidence/ 2>/dev/null || true
+          cp -f /tmp/sv04_508/.pio/build/STM32F103RET6_creality/firmware.bin evidence/UNTESTED_NOT_APPROVED_FOR_FLASH.bin 2>/dev/null || true
+          echo 'FLASH_ALLOWED=NO. Compiler output is not hardware approval.' > evidence/README_NO_FLASH.txt
+      - name: Upload diagnostics and unapproved candidate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SV04_NEXT_509_BUILD_DIAGNOSTICS_NO_FLASH
+          path: evidence/
+          if-no-files-found: warn
