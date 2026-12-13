@@ -1,0 +1,18 @@
+{
+  "revision": "508",
+  "source": "507 C3-patched reconstructed 480; only Version.h and M115.cpp identity changed",
+  "critical_sha256": {
+    "Marlin/src/gcode/calibrate/G28.cpp": "0a66f0b9fb5ae93d63ec894436728f2145793e1c06d5d1dd0b80e59ad2bc8d7e",
+    "Marlin/src/module/motion.cpp": "e2c00231bacdda2cac435cc78aedd5cea16482a2228794631ca2e56b173c8a41",
+    "Marlin/src/lcd/e3v2/creality/LCD_RTS.h": "e7b5ff4a44082e68960269b581d168a87d3b08ed2fe2600d86a3ed26ef8fe82a",
+    "Marlin/src/lcd/e3v2/creality/LCD_RTS.cpp": "0ccaa053f6ca4cff8c0a5720a4a051b06304c2ec61329874f4041bdd199452ea",
+    "Marlin/src/feature/sv04_claude_auto60/sv04_claude_auto60_core.h": "a3c2f7402319ca525ce0ec512c566a3b0c63a2339b5b5913daa60b9e043f574c",
+    "Marlin/src/feature/sv04_claude_c3/sv04_c3_eeprom_view.h": "5ef7cbfcaa3bd51c1a5ac428e46e9cf73e5e7c99cc9414794184e9ecad7da755",
+    "Marlin/src/feature/sv04_claude_c3/sv04_c3_mesh_handoff.h": "95243629632c933280a5b708000ad86adc969828c2db052f2b1844f773086b52"
+  },
+  "dwin": "Existing source mesh 0x2300 path. DWIN 503 reference retained separately, not patched. C3 status HMI objects absent.",
+  "c3_mesh_handoff": "Header included in source, not connected to display publisher",
+  "flash_allowed": false,
+  "hardware_tested": false,
+  "stm32_build_performed": false
+}
